@@ -5,9 +5,11 @@ const { spawn } = require('node:child_process');
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT || 4173);
+const DEMO = process.argv.includes('--demo') || process.env.DEMO === '1';
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_DIR = path.join(__dirname, 'data');
-const DATA_FILE = path.join(DATA_DIR, 'review-data.json');
+// Demo mode keeps its own throwaway file so it never touches real review data.
+const DATA_FILE = path.join(DATA_DIR, DEMO ? 'demo-review-data.json' : 'review-data.json');
 const MAX_BODY_BYTES = 64 * 1024;
 
 const MIME_TYPES = {
@@ -142,7 +144,19 @@ function profilePayload(profile) {
   };
 }
 
+async function syncDemoGames(username, maxGames) {
+  const { DEMO_URL, demoRawGames } = require('./demo');
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  return demoRawGames(username, maxGames).map((raw) => ({
+    ...normalizeGame(raw, username),
+    lichessAnalyzed: raw.analysed,
+    url: DEMO_URL,
+  }));
+}
+
 async function syncGames(username, maxGames) {
+  if (DEMO) return syncDemoGames(username, maxGames);
+
   async function fetchNdjson(extraParams = {}) {
     const params = new URLSearchParams({
       max: String(maxGames),
@@ -224,6 +238,9 @@ const server = http.createServer(async (request, response) => {
       existing.username = username;
       existing.lastSyncedAt = Date.now();
       existing.tracking ||= {};
+      if (DEMO && !Object.keys(existing.tracking).length) {
+        existing.tracking = require('./demo').demoTracking(games);
+      }
       store.profiles[key] = existing;
       writeStore(store);
       return sendJson(response, 200, profilePayload(existing));
@@ -259,9 +276,11 @@ const server = http.createServer(async (request, response) => {
   }
 });
 
+if (DEMO) fs.rmSync(DATA_FILE, { force: true });
+
 server.listen(PORT, HOST, () => {
   const address = `http://${HOST}:${PORT}`;
-  console.log(`Lichess Review Queue is running at ${address}`);
+  console.log(`Lichess Review Queue is running at ${address}${DEMO ? ' (demo mode: sample games, nothing is fetched from Lichess)' : ''}`);
   if (process.env.NO_OPEN !== '1' && process.platform === 'win32') {
     const child = spawn('cmd.exe', ['/c', 'start', '', address], {
       detached: true,

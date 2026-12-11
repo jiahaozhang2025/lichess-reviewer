@@ -1,3 +1,6 @@
 data/review-data.json
 data/review-data.json.tmp
 .playwright-cli/
+data/demo-review-data.json
+data/demo-review-data.json.tmp
+docs/*.mp4

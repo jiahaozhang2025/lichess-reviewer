@@ -4,10 +4,10 @@
   "private": true,
   "description": "A local random review queue for past Lichess games.",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "demo": "node server.js --demo"
   },
   "engines": {
     "node": ">=18"
   }
 }
-

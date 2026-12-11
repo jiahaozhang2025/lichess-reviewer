@@ -2,6 +2,10 @@
 
 A small local web app that syncs a Lichess user's public games, chooses a random game from a filtered review pool, opens it on Lichess, and remembers what has been opened or reviewed.
 
+![Demo: sync games, filter to blitz losses, draw a random game, mark it reviewed](docs/demo.gif)
+
+*The demo runs in demo mode with made-up sample games.*
+
 ## Start
 
 Double-click `start.cmd`, or run:
@@ -11,6 +15,16 @@ npm start
 ```
 
 The app opens at <http://127.0.0.1:4173>.
+
+### Try it without a Lichess account
+
+```powershell
+npm run demo
+```
+
+Demo mode serves generated sample games (made-up opponents, links go to the blank Lichess analysis board), never contacts Lichess, and keeps its own throwaway data file, so it does not touch your real review history. Enter any name, such as `demo`.
+
+To re-record the GIF above, see `scripts/record-demo.js` (needs Playwright and ffmpeg).
 
 ## How it works
 
