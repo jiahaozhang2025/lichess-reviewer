@@ -1,4 +1,15 @@
-// Records the README/announcement demo from demo mode (sample games only).
+// Records the README/announcement demo.
+//
+// Two modes:
+//   sample (default)  demo mode's made-up games.
+//   real              REAL_USER=<lichess name> FEATURE_GAME=<game id>
+//                     Your real games, fetched from Lichess when you record.
+//                     Before the page sees them, your name becomes "you", and
+//                     other people's names, all dates and your rating become
+//                     placeholders, which are also blurred. Bot and Stockfish
+//                     names stay. The draw is steered to FEATURE_GAME. Keep
+//                     REAL_USER and FEATURE_GAME out of the repo: a game ID
+//                     leads straight to your profile.
 //
 // Needs Playwright and ffmpeg on PATH. Playwright is not a dependency of this
 // app; point NODE_PATH at any node_modules folder that has it, e.g.
@@ -18,20 +29,30 @@ const OUT_DIR = path.join(ROOT, 'docs');
 const PORT = 4190;
 const VIEWPORT = { width: 1280, height: 720 };
 const SCALE = 1.5;
+const REAL_USER = process.env.REAL_USER || '';
+const FEATURE_GAME = process.env.FEATURE_GAME || '';
 
-const CURSOR_SCRIPT = `
+function pageScript(redactNames) {
+  return `
 (() => {
   // The app smooth-scrolls after a sync; the demo does its own scrolling.
   Element.prototype.scrollIntoView = function () {};
-  // Same draws on every run.
+  // Same draws on every run, unless the demo steers the next one.
   let seed = ${Number(process.env.DEMO_SEED || 3)} >>> 0;
+  window.__forceRandom = null;
   Math.random = () => {
+    if (window.__forceRandom !== null) {
+      const value = window.__forceRandom;
+      window.__forceRandom = null;
+      return value;
+    }
     seed = (seed + 0x6d2b79f5) >>> 0;
     let t = seed;
     t = Math.imul(t ^ (t >>> 15), t | 1);
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+  const redactNames = ${redactNames ? JSON.stringify(redactNames) : 'null'};
   addEventListener('DOMContentLoaded', () => {
     const cursor = document.createElement('div');
     cursor.id = 'demo-cursor';
@@ -48,6 +69,9 @@ const CURSOR_SCRIPT = `
         background: rgba(45,106,79,.35); transform: scale(0); opacity: 0; }
       #demo-cursor.ping span { animation: demo-ping 450ms ease-out; }
       @keyframes demo-ping { from { transform: scale(.2); opacity: 1; } to { transform: scale(1.4); opacity: 0; } }
+      .redact, .redact * { color: transparent !important; text-shadow: 0 0 8px rgba(23,33,28,.9) !important;
+        text-decoration: none !important; }
+      body.redacting #username { color: transparent !important; text-shadow: 0 0 8px rgba(23,33,28,.9); }
     \`;
     document.head.append(style);
     document.body.append(cursor);
@@ -59,9 +83,112 @@ const CURSOR_SCRIPT = `
         setTimeout(() => cursor.classList.remove('down'), 160);
       },
     };
+
+    if (!redactNames) return;
+    // Blur placeholders the moment they render (observer callbacks run before paint).
+    document.body.classList.add('redacting');
+    const people = new Set(redactNames);
+    const mark = (element, on) => element && element.classList.toggle('redact', Boolean(on));
+    const redact = () => {
+      const opponent = document.querySelector('#opponent-name');
+      const human = opponent && people.has(opponent.textContent);
+      mark(document.querySelector('#user-rating'), true);
+      mark(document.querySelector('#game-date'), true);
+      mark(opponent, human);
+      mark(document.querySelector('#opponent-rating'), human);
+      document.querySelectorAll('.history-row').forEach((row) => {
+        const link = row.querySelector('a');
+        mark(link, people.has(link.textContent.replace(/^vs /, '')));
+        mark(row.children[2], true);
+      });
+    };
+    redact();
+    new MutationObserver(redact).observe(document.body, { subtree: true, childList: true, characterData: true });
   });
 })();
 `;
+}
+
+// Real games with everything identifying swapped out before the page sees it.
+async function realProfile() {
+  const { syncGames } = require('../server.js');
+  // Lichess streams about 20 games a second, so REAL_CACHE=<file outside the
+  // repo> keeps the raw sync between takes.
+  const cache = process.env.REAL_CACHE;
+  const games = cache && fs.existsSync(cache)
+    ? JSON.parse(fs.readFileSync(cache, 'utf8'))
+    : await syncGames(REAL_USER, 3000);
+  if (cache && !fs.existsSync(cache)) fs.writeFileSync(cache, JSON.stringify(games));
+  const self = REAL_USER.toLowerCase();
+  const letters = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  const fakes = new Map();
+  const fakeName = (name) => {
+    if (!fakes.has(name)) {
+      const length = 6 + Math.floor(Math.random() * 7);
+      fakes.set(name, Array.from({ length }, () => letters[Math.floor(Math.random() * letters.length)]).join(''));
+    }
+    return fakes.get(name);
+  };
+  const keeps = (name, title) => title === 'BOT' || name === 'Anonymous' || name.startsWith('Stockfish level');
+  const shift = -Math.round((200 + Math.random() * 200) * 24 * 60 * 60 * 1000);
+  const placeholderRating = 1500;
+
+  let saved = {};
+  try {
+    saved = JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'review-data.json'), 'utf8')).profiles?.[self]?.tracking || {};
+  } catch {}
+
+  const sanitized = games.map((game) => {
+    const copy = structuredClone(game);
+    const botName = game.opponent.title === 'BOT' ? game.opponent.name : null;
+    for (const side of ['white', 'black']) {
+      const player = copy[side];
+      if (player.name.toLowerCase() === self) {
+        player.name = 'you';
+        player.rating = placeholderRating;
+      } else if (!keeps(player.name, player.name === botName ? 'BOT' : null)) {
+        player.name = fakeName(player.name);
+        player.rating = placeholderRating;
+      }
+    }
+    if (!keeps(copy.opponent.name, copy.opponent.title)) {
+      copy.opponent.name = fakeName(copy.opponent.name);
+      copy.opponent.rating = placeholderRating;
+    }
+    copy.createdAt += shift;
+    copy.lastMoveAt = (copy.lastMoveAt || game.createdAt) + shift;
+    copy.url = 'https://lichess.org/';
+    copy.tracking = saved[game.id] || {};
+    return copy;
+  });
+
+  const leaked = JSON.stringify(sanitized).toLowerCase().includes(self);
+  if (leaked) throw new Error('Sanitized data still contains the username.');
+  if (FEATURE_GAME && !sanitized.some((game) => game.id === FEATURE_GAME)) {
+    throw new Error('FEATURE_GAME is not among the synced games.');
+  }
+  return { games: sanitized, redactNames: [...fakes.values()] };
+}
+
+async function routeApi(page, profile) {
+  const byId = new Map(profile.games.map((game) => [game.id, game]));
+  await page.route('**/api/state*', (route) => route.fulfill({ json: { games: [], lastSyncedAt: null, username: null } }));
+  await page.route('**/api/sync', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await route.fulfill({ json: { username: 'you', lastSyncedAt: Date.now(), games: profile.games } });
+  });
+  await page.route('**/api/games/*/tracking', async (route) => {
+    const id = route.request().url().split('/api/games/')[1].split('/')[0];
+    const { action } = route.request().postDataJSON();
+    const game = byId.get(id);
+    const tracking = { ...game.tracking };
+    if (action === 'opened') tracking.openedAt = Date.now();
+    if (action === 'reviewed') tracking.reviewedAt = Date.now();
+    if (action === 'unreviewed') delete tracking.reviewedAt;
+    game.tracking = tracking;
+    await route.fulfill({ json: { tracking } });
+  });
+}
 
 function startServer() {
   const server = spawn(process.execPath, [path.join(ROOT, 'server.js'), '--demo'], {
@@ -77,6 +204,10 @@ function startServer() {
 }
 
 async function main() {
+  if (REAL_USER && !FEATURE_GAME) throw new Error('Real mode needs FEATURE_GAME.');
+  const profile = REAL_USER ? await realProfile() : null;
+  if (profile) console.log(`${profile.games.length} real games, ${profile.redactNames.length} people masked`);
+
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const frameDir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-demo-'));
   const server = await startServer();
@@ -85,8 +216,9 @@ async function main() {
     .catch(() => chromium.launch({ channel: 'msedge' }))
     .catch(() => chromium.launch({ channel: 'chrome' }));
   const context = await browser.newContext({ viewport: VIEWPORT, deviceScaleFactor: SCALE });
-  await context.addInitScript(CURSOR_SCRIPT);
+  await context.addInitScript(pageScript(profile?.redactNames));
   const page = await context.newPage();
+  if (profile) await routeApi(page, profile);
   await page.goto(`http://127.0.0.1:${PORT}/`);
   await page.waitForFunction(() => window.__cursor);
   await page.waitForTimeout(400);
@@ -140,13 +272,23 @@ async function main() {
     await page.evaluate(() => window.__cursor.press());
     await page.selectOption(selector, value);
   };
+  const steerNextDraw = (id) => page.evaluate((gameId) => {
+    const pool = filteredGames();
+    const index = pool.findIndex((game) => game.id === gameId);
+    if (index < 0) throw new Error('Featured game is not in the filtered pool.');
+    window.__forceRandom = (index + 0.5) / pool.length;
+  }, id);
 
   // --- The demo -------------------------------------------------------------
   await wait(1300);
   await click('#username', { dx: -80 });
   await wait(250);
-  await page.keyboard.type('demo', { delay: 140 });
+  await page.keyboard.type(profile ? 'xxxxxxx' : 'demo', { delay: 140 });
   await wait(450);
+  if (profile) {
+    await choose('#max-games', '3000');
+    await wait(450);
+  }
   await click('#sync-button');
   await page.waitForSelector('#workspace:not(.hidden)');
   await wait(300);
@@ -157,13 +299,18 @@ async function main() {
   await wait(900);
   await choose('#speed-filter', 'blitz');
   await wait(1100);
+  if (profile) await steerNextDraw(FEATURE_GAME);
   await click('#draw-button');
   await wait(500);
   await scrollToShow('.draw-panel', 16, 900);
-  await wait(2600);
+  await wait(profile ? 3400 : 2600);
 
-  await click('#another-button');
-  await wait(2300);
+  if (profile) {
+    await moveTo('#open-game', { pause: 1100 });
+  } else {
+    await click('#another-button');
+    await wait(2300);
+  }
   await click('#reviewed-button');
   await wait(1700);
 

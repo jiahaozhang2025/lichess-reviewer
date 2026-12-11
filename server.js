@@ -79,7 +79,33 @@ function cleanUsername(value) {
 }
 
 function playerName(player) {
+  if (player?.aiLevel) return `Stockfish level ${player.aiLevel}`;
   return player?.user?.name || player?.name || 'Anonymous';
+}
+
+const PIECE_NAMES = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen' };
+
+// Games from a custom position have no opening name. Describe the start
+// instead, recognising simple odds games such as the Leela odds bots.
+function startPositionLabel(game) {
+  if (game.variant === 'chess960') return 'Chess960';
+  if (!game.initialFen) return null;
+  const count = (text) => [...text].reduce((tally, piece) => ({ ...tally, [piece]: (tally[piece] || 0) + 1 }), {});
+  const have = count(game.initialFen.split(' ')[0].replace(/[^a-zA-Z]/g, ''));
+  const full = count('rnbqkbnrppppppppRNBQKBNRPPPPPPPP');
+  const missing = { white: [], black: [] };
+  for (const piece of new Set([...Object.keys(full), ...Object.keys(have)])) {
+    const gap = (full[piece] || 0) - (have[piece] || 0);
+    if (gap < 0 || (gap > 0 && piece.toLowerCase() === 'k')) return 'Custom start position';
+    const side = piece === piece.toUpperCase() ? 'white' : 'black';
+    for (let index = 0; index < gap; index += 1) missing[side].push(PIECE_NAMES[piece.toLowerCase()]);
+  }
+  const giving = ['white', 'black'].filter((side) => missing[side].length);
+  if (giving.length === 1 && missing[giving[0]].length === 1) {
+    const side = giving[0];
+    return `${side[0].toUpperCase()}${side.slice(1)} gives ${missing[side][0]} odds`;
+  }
+  return 'Custom start position';
 }
 
 function normalizeGame(game, username) {
@@ -123,8 +149,9 @@ function normalizeGame(game, username) {
     opponent: {
       name: playerName(opponent),
       rating: opponent?.rating ?? null,
+      title: opponent?.user?.title || null,
     },
-    opening: game.opening?.name || null,
+    opening: game.opening?.name || startPositionLabel(game),
     eco: game.opening?.eco || null,
     lichessAnalyzed,
     url: `https://lichess.org/${game.id}`,
@@ -276,17 +303,21 @@ const server = http.createServer(async (request, response) => {
   }
 });
 
-if (DEMO) fs.rmSync(DATA_FILE, { force: true });
+module.exports = { normalizeGame, syncGames };
 
-server.listen(PORT, HOST, () => {
-  const address = `http://${HOST}:${PORT}`;
-  console.log(`Lichess Review Queue is running at ${address}${DEMO ? ' (demo mode: sample games, nothing is fetched from Lichess)' : ''}`);
-  if (process.env.NO_OPEN !== '1' && process.platform === 'win32') {
-    const child = spawn('cmd.exe', ['/c', 'start', '', address], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    child.unref();
-  }
-});
+if (require.main === module) {
+  if (DEMO) fs.rmSync(DATA_FILE, { force: true });
+
+  server.listen(PORT, HOST, () => {
+    const address = `http://${HOST}:${PORT}`;
+    console.log(`Lichess Review Queue is running at ${address}${DEMO ? ' (demo mode: sample games, nothing is fetched from Lichess)' : ''}`);
+    if (process.env.NO_OPEN !== '1' && process.platform === 'win32') {
+      const child = spawn('cmd.exe', ['/c', 'start', '', address], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      child.unref();
+    }
+  });
+}

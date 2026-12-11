@@ -2,9 +2,9 @@
 
 A small local web app that syncs a Lichess user's public games, chooses a random game from a filtered review pool, opens it on Lichess, and remembers what has been opened or reviewed.
 
-![Demo: sync games, filter to blitz losses, draw a random game, mark it reviewed](docs/demo.gif)
+![Demo: sync about 2,900 real games, filter to blitz losses, draw a rook-odds loss to LeelaRookOdds, mark it reviewed](docs/demo.gif)
 
-*The demo runs in demo mode with made-up sample games.*
+*Real games from my account. My username is shown as "you"; other players' names, dates and my rating are hidden.*
 
 ## Start
 
