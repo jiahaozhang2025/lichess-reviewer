@@ -11,6 +11,17 @@
 //                     REAL_USER and FEATURE_GAME out of the repo: a game ID
 //                     leads straight to your profile.
 //
+//   LICHESS_CLIP=<dir>  (real mode, optional) After the draw, click "Open on
+//                     Lichess" and play a Lichess tab built from stills of the
+//                     game page (already masked), then come back and mark the
+//                     game reviewed. Lichess blocks automated browsers, so the
+//                     stills are taken from a normal browser beforehand. The
+//                     dir holds top.png (before the click), running.png (the
+//                     page after the click, as tall as a scroll of `scroll`
+//                     px), done.png (finished analysis, at that scroll) and
+//                     meta.json: { width, height, scroll, button: [x, y],
+//                     rest: [x, y] } in still pixels.
+//
 // Needs Playwright and ffmpeg on PATH. Playwright is not a dependency of this
 // app; point NODE_PATH at any node_modules folder that has it, e.g.
 //   npx -y playwright install chromium   (once)
@@ -31,6 +42,17 @@ const VIEWPORT = { width: 1280, height: 720 };
 const SCALE = 1.5;
 const REAL_USER = process.env.REAL_USER || '';
 const FEATURE_GAME = process.env.FEATURE_GAME || '';
+const LICHESS_CLIP = process.env.LICHESS_CLIP || '';
+
+// A stand-in Lichess tab: the stills stacked, revealed and scrolled on cue.
+const lichessPage = () => `<!DOCTYPE html><html><head><style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #edebe9; }
+  img { position: absolute; left: 0; top: 0; width: 100%; display: block; }
+  #running, #done { opacity: 0; }
+  #done { transition: opacity 350ms ease; }
+</style></head><body>
+  <img id="top" src="/__lichess/top.png"><img id="running" src="/__lichess/running.png"><img id="done" src="/__lichess/done.png">
+</body></html>`;
 
 function pageScript(redactNames) {
   return `
@@ -205,8 +227,10 @@ function startServer() {
 
 async function main() {
   if (REAL_USER && !FEATURE_GAME) throw new Error('Real mode needs FEATURE_GAME.');
+  if (LICHESS_CLIP && !REAL_USER) throw new Error('LICHESS_CLIP needs real mode.');
   const profile = REAL_USER ? await realProfile() : null;
   if (profile) console.log(`${profile.games.length} real games, ${profile.redactNames.length} people masked`);
+  const clip = LICHESS_CLIP ? JSON.parse(fs.readFileSync(path.join(LICHESS_CLIP, 'meta.json'), 'utf8')) : null;
 
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const frameDir = fs.mkdtempSync(path.join(os.tmpdir(), 'review-demo-'));
@@ -217,25 +241,44 @@ async function main() {
     .catch(() => chromium.launch({ channel: 'chrome' }));
   const context = await browser.newContext({ viewport: VIEWPORT, deviceScaleFactor: SCALE });
   await context.addInitScript(pageScript(profile?.redactNames));
+  if (clip) {
+    await context.route(/\/__lichess(\/|$)/, (route) => {
+      const name = new URL(route.request().url()).pathname.replace(/^\/__lichess\/?/, '');
+      if (!name) return route.fulfill({ contentType: 'text/html', body: lichessPage() });
+      return route.fulfill({ path: path.join(LICHESS_CLIP, path.basename(name)) });
+    });
+  }
   const page = await context.newPage();
   if (profile) await routeApi(page, profile);
   await page.goto(`http://127.0.0.1:${PORT}/`);
   await page.waitForFunction(() => window.__cursor);
   await page.waitForTimeout(400);
 
-  // Capture every painted frame with its timestamp.
+  // Capture every painted frame with its timestamp. A frame lasts until the
+  // next one; the last frame before a stop lasts until the stop.
   const frames = [];
-  const cdp = await context.newCDPSession(page);
-  cdp.on('Page.screencastFrame', ({ data, metadata, sessionId }) => {
-    const file = path.join(frameDir, `f${String(frames.length).padStart(5, '0')}.jpg`);
-    fs.writeFileSync(file, Buffer.from(data, 'base64'));
-    frames.push({ file, time: metadata.timestamp });
-    cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
-  });
-  await cdp.send('Page.startScreencast', {
-    format: 'jpeg', quality: 95,
-    maxWidth: VIEWPORT.width * SCALE, maxHeight: VIEWPORT.height * SCALE,
-  });
+  let cdp = null;
+  const startCapture = async (target) => {
+    const session = await context.newCDPSession(target);
+    cdp = session;
+    session.on('Page.screencastFrame', ({ data, metadata, sessionId }) => {
+      const file = path.join(frameDir, `f${String(frames.length).padStart(5, '0')}.jpg`);
+      fs.writeFileSync(file, Buffer.from(data, 'base64'));
+      frames.push({ file, time: metadata.timestamp, arrived: Date.now() });
+      session.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
+    });
+    await session.send('Page.startScreencast', {
+      format: 'jpeg', quality: 95,
+      maxWidth: VIEWPORT.width * SCALE, maxHeight: VIEWPORT.height * SCALE,
+    });
+  };
+  const stopCapture = async () => {
+    await cdp.send('Page.stopScreencast');
+    await cdp.detach().catch(() => {});
+    const last = frames[frames.length - 1];
+    if (last) last.duration = Math.max(0.04, (Date.now() - last.arrived) / 1000);
+  };
+  await startCapture(page);
 
   const wait = (ms) => page.waitForTimeout(ms);
   const scrollTo = async (top, ms = 900) => {
@@ -279,6 +322,57 @@ async function main() {
     window.__forceRandom = (index + 0.5) / pool.length;
   }, id);
 
+  // "Open on Lichess", the stand-in Lichess tab, then back to the app.
+  const lichessTab = async () => {
+    // Keep the click from opening a real tab; the app still records "opened".
+    await page.evaluate(() => document.querySelector('#open-game')
+      .addEventListener('click', (event) => event.preventDefault()));
+    await click('#open-game', { pause: 900 });
+    await wait(500);
+    const from = await page.locator('#open-game').boundingBox();
+    await stopCapture();
+
+    const tab = await context.newPage();
+    await tab.goto(`http://127.0.0.1:${PORT}/__lichess`);
+    await tab.waitForFunction(() => window.__cursor
+      && [...document.images].every((img) => img.complete && img.naturalWidth));
+    const k = VIEWPORT.width / clip.width;
+    const cursorTo = (x, y) => tab.evaluate(([cx, cy]) => window.__cursor.move(cx, cy), [x, y]);
+    await cursorTo(from.x + from.width / 2, from.y + from.height / 2);
+    await tab.waitForTimeout(700); // let the cursor settle before filming
+    await startCapture(tab);
+    await tab.waitForTimeout(1000);
+    await cursorTo(clip.button[0] * k, clip.button[1] * k);
+    await tab.waitForTimeout(850);
+    await tab.evaluate(() => window.__cursor.press());
+    await tab.waitForTimeout(160);
+    await tab.evaluate(() => { document.querySelector('#running').style.opacity = '1'; });
+    await tab.waitForTimeout(900);
+    // Scroll down to the analysis panel while the cursor heads for the graph.
+    await cursorTo(clip.rest[0] * k, clip.rest[1] * k);
+    await tab.evaluate(([dy, ms]) => new Promise((done) => {
+      const strip = document.querySelector('#running');
+      const t0 = performance.now();
+      const step = (now) => {
+        const p = Math.min(1, (now - t0) / ms);
+        const eased = p < 0.5 ? 2 * p * p : 1 - (-2 * p + 2) ** 2 / 2;
+        strip.style.transform = `translateY(${-dy * eased}px)`;
+        if (p < 1) requestAnimationFrame(step); else done();
+      };
+      requestAnimationFrame(step);
+    }), [clip.scroll * k, 900]);
+    await tab.waitForTimeout(1300);
+    // The wait for the analysis is cut: straight to the finished graph.
+    await tab.evaluate(() => { document.querySelector('#done').style.opacity = '1'; });
+    await tab.waitForTimeout(3000);
+    await stopCapture();
+    await tab.close();
+
+    await page.bringToFront();
+    await startCapture(page);
+    await wait(600);
+  };
+
   // --- The demo -------------------------------------------------------------
   await wait(1300);
   await click('#username', { dx: -80 });
@@ -305,7 +399,9 @@ async function main() {
   await scrollToShow('.draw-panel', 16, 900);
   await wait(profile ? 3400 : 2600);
 
-  if (profile) {
+  if (clip) {
+    await lichessTab();
+  } else if (profile) {
     await moveTo('#open-game', { pause: 1100 });
   } else {
     await click('#another-button');
@@ -319,14 +415,14 @@ async function main() {
   await wait(2800);
   // ---------------------------------------------------------------------------
 
-  await cdp.send('Page.stopScreencast');
+  await stopCapture();
   await browser.close();
   server.kill();
 
   // Variable-rate frames -> concat list with real durations.
   const list = frames.map((frame, index) => {
     const next = frames[index + 1];
-    const duration = next ? next.time - frame.time : 0.5;
+    const duration = frame.duration ?? (next ? next.time - frame.time : 0.5);
     return `file '${frame.file.replaceAll('\\', '/')}'\nduration ${duration.toFixed(4)}`;
   });
   list.push(`file '${frames[frames.length - 1].file.replaceAll('\\', '/')}'`);
